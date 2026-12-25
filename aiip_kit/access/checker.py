@@ -77,7 +77,7 @@ class DragonflyAccessChecker:
         self._roles_prefix = roles_prefix
         self._clock_ms = clock_ms
         self._check = redis.register_script(CHECK)
-        self._inflight: dict[tuple[UUID, UUID], asyncio.Future[AclSnapshot]] = {}
+        self._inflight: dict[tuple[UUID, UUID], asyncio.Future[AclSnapshot | None]] = {}
 
     async def grant(self, principal: Principal, project_id: UUID) -> ProjectGrant:
         keys = [
@@ -103,6 +103,8 @@ class DragonflyAccessChecker:
                 lifecycle_version=int(_text(reply[3])),
             )
         snapshot = await self._fetch(project_id, principal.user_id)
+        if snapshot.fresh_until_ms < self._clock_ms():
+            raise DependencyUnavailableError("projects")
         if (grant := snapshot.grant()) is None:
             raise ProjectNotFoundError(project_id)
         return grant
@@ -114,12 +116,18 @@ class DragonflyAccessChecker:
 
     async def _fetch(self, project_id: UUID, user_id: UUID) -> AclSnapshot:
         key = (project_id, user_id)
-        if (pending := self._inflight.get(key)) is not None:
-            return await asyncio.shield(pending)
-        future: asyncio.Future[AclSnapshot] = asyncio.get_running_loop().create_future()
+        while (pending := self._inflight.get(key)) is not None:
+            snapshot = await asyncio.shield(pending)
+            if snapshot is not None:
+                return snapshot
+        future: asyncio.Future[AclSnapshot | None] = asyncio.get_running_loop().create_future()
         self._inflight[key] = future
         try:
             snapshot = await self._source.fetch(project_id, user_id)
+        except asyncio.CancelledError:
+            # При отмене инициатора один из оставшихся запросов берёт чтение на себя.
+            future.set_result(None)
+            raise
         except BaseException as exc:
             future.set_exception(exc)
             # исключение уже отдано ожидающим; без этого asyncio ругается на непрочитанное
