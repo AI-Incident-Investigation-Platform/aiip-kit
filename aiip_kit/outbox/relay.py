@@ -3,12 +3,12 @@ import json
 import logging
 import random
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-import asyncpg
 from sqlalchemy import Table, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -16,6 +16,7 @@ from aiip_kit.errors import DependencyUnavailableError
 from aiip_kit.messaging.message import MessageV1
 from aiip_kit.messaging.publisher import Publisher
 from aiip_kit.messaging.topology import Destination
+from aiip_kit.outbox.schedule import listen, run_scheduled
 from aiip_kit.outbox.tables import NOTIFY_CHANNEL
 
 log = logging.getLogger(__name__)
@@ -25,12 +26,12 @@ log = logging.getLogger(__name__)
 class RelaySettings:
     batch_size: int = 50
     lease_seconds: int = 30
-    poll_interval_seconds: float = 1.0
     max_attempts: int = 60
     max_backoff_seconds: int = 300
     # отправленные строки хранятся сутки для разбора, потом удаляются
     keep_delivered_hours: int = 24
     purge_every_seconds: int = 60
+    independent_exchange: str | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class _Claimed:
     body: dict[str, Any]
     headers: dict[str, str]
     attempts: int
+    available_at: datetime
 
 
 class OutboxRelay:
@@ -67,46 +69,74 @@ class OutboxRelay:
     def wake(self) -> None:
         self._wake.set()
 
-    async def run(self, stop: asyncio.Event, listen_dsn: str | None = None) -> None:
-        """Цикл до `stop`. С `listen_dsn` будится `NOTIFY outbox`, иначе только опросом."""
-        listener = await self._listen(listen_dsn) if listen_dsn else None
-        loop = asyncio.get_running_loop()
-        next_purge = loop.time()
-        try:
-            while not stop.is_set():
-                try:
-                    sent = await self.run_once()
-                    if loop.time() >= next_purge:
-                        await self.purge_delivered()
-                        next_purge = loop.time() + self._settings.purge_every_seconds
-                except Exception:
-                    log.exception("Ошибка relay outbox", extra={"event": "outbox.relay_failed"})
-                    sent = 0
-                if sent >= self._settings.batch_size:
-                    continue
-                self._wake.clear()
-                waiters = {
-                    asyncio.ensure_future(self._wake.wait()),
-                    asyncio.ensure_future(stop.wait()),
-                }
-                _, pending = await asyncio.wait(
-                    waiters,
-                    timeout=self._settings.poll_interval_seconds,
-                    return_when=asyncio.FIRST_COMPLETED,
+    async def run(
+        self,
+        stop: asyncio.Event,
+        listen_dsn: str,
+        *,
+        channels: Mapping[str, asyncio.Event] | None = None,
+    ) -> None:
+        subscriptions = {**(channels or {}), NOTIFY_CHANNEL: self._wake}
+        async with asyncio.TaskGroup() as group:
+            listener = group.create_task(listen(listen_dsn, subscriptions))
+            try:
+                await run_scheduled(
+                    stop,
+                    self._wake,
+                    self._drain,
+                    self.purge_delivered,
+                    self._settings.purge_every_seconds,
                 )
-                for task in pending:
-                    task.cancel()
-        finally:
-            if listener is not None:
-                await listener.close()
+            finally:
+                listener.cancel()
+
+    async def _drain(self) -> float | None:
+        if await self.run_once() >= self._settings.batch_size:
+            return 0
+        c = self._table.c
+        # Учитываем и чужие lease: после падения владельца нового NOTIFY не будет.
+        deadline = func.min(func.greatest(c.available_at, c.lease_until))
+        async with self._session_maker() as session:
+            delay = await session.scalar(
+                select(deadline - func.now()).where(c.delivered_at.is_(None), c.parked_at.is_(None))
+            )
+        return None if delay is None else max(0.05, delay.total_seconds())
 
     async def run_once(self) -> int:
         """Один проход: захватить, отправить, отметить. Возвращает число захваченных."""
         lease_token = uuid.uuid4()
+        deadline = asyncio.get_running_loop().time() + self._settings.lease_seconds / 2
         claimed = await self._claim(lease_token)
-        for item in claimed:
-            await self._deliver(item, lease_token)
+        independent = self._settings.independent_exchange
+        if independent is not None and len(claimed) > 1:
+            # UPDATE RETURNING не гарантирует порядок исходного SELECT.
+            claimed.sort(key=lambda item: (item.available_at, item.message_id))
+            separate: list[_Claimed] = []
+            regular: list[_Claimed] = []
+            for item in claimed:
+                isolated = (
+                    isinstance(item.destination, dict)
+                    and item.destination.get("exchange") == independent
+                )
+                target = separate if isolated else regular
+                target.append(item)
+            if separate and regular:
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(self._deliver_batch(separate, lease_token, deadline))
+                    group.create_task(self._deliver_batch(regular, lease_token, deadline))
+                return len(claimed)
+        await self._deliver_batch(claimed, lease_token, deadline)
         return len(claimed)
+
+    async def _deliver_batch(
+        self, items: list[_Claimed], lease_token: UUID, deadline: float
+    ) -> None:
+        for item in items:
+            # Не публикуем хвост медленной пачки по устаревшей аренде.
+            # Остаток доступен для reclaim по lease_until без нового NOTIFY.
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await self._deliver(item, lease_token)
 
     async def purge_delivered(self) -> int:
         table = self._table
@@ -148,6 +178,7 @@ class OutboxRelay:
                     table.c.body,
                     table.c.headers,
                     table.c.attempts,
+                    table.c.available_at,
                 )
             )
             return [_Claimed(*row) for row in rows.all()]
@@ -166,11 +197,13 @@ class OutboxRelay:
             parked = attempts >= self._settings.max_attempts or not isinstance(
                 exc, DependencyUnavailableError
             )
+            cause = exc.__cause__ if isinstance(exc, DependencyUnavailableError) else None
+            error_code = type(cause or exc).__name__[:64]
             values: dict[str, object] = {
                 "attempts": attempts,
                 "lease_token": None,
                 "lease_until": None,
-                "last_error_code": type(exc).__name__[:64],
+                "last_error_code": error_code,
             }
             if parked:
                 values["parked_at"] = func.now()
@@ -179,13 +212,17 @@ class OutboxRelay:
                     extra={
                         "event": "outbox.parked",
                         "outbox_message": {"id": str(item.message_id), "attempts": attempts},
-                        "error": {"type": type(exc).__name__},
+                        "error": {"type": error_code},
                     },
                 )
             else:
                 values["available_at"] = func.now() + timedelta(seconds=self._backoff(attempts))
             async with self._session_maker() as session, session.begin():
-                await session.execute(update(table).where(owned).values(**values))
+                statement = update(table).where(owned).values(**values)
+                if not parked:
+                    # Другие реплики могут ждать более позднего истечения lease.
+                    statement = statement.returning(func.pg_notify(NOTIFY_CHANNEL, ""))
+                await session.execute(statement)
             return
         async with self._session_maker() as session, session.begin():
             await session.execute(
@@ -197,8 +234,3 @@ class OutboxRelay:
     def _backoff(self, attempts: int) -> float:
         base = min(self._settings.max_backoff_seconds, 2**attempts)
         return base * random.uniform(0.5, 1.0)
-
-    async def _listen(self, dsn: str) -> asyncpg.Connection:
-        connection = await asyncpg.connect(dsn)
-        await connection.add_listener(NOTIFY_CHANNEL, lambda *_: self._wake.set())
-        return connection

@@ -15,18 +15,31 @@
 Чего здесь нет: бизнес-моделей, `Permission`, DI, настроек и миграций —
 это у сервиса. Код пакета никогда сам не делает commit.
 
+## Версии каталога
+
+`catalog_guard_table` регистрирует таблицу в metadata сервиса. `CatalogGuards`
+читает `snapshot` до сетевого запроса. Встречная проверка выполняет `advance`
+или `advance_many`, затем отдельным SELECT при READ COMMITTED проверяет
+данные и фиксирует транзакцию до ответа. Инициатор вызывает `unchanged`
+в транзакции записи и при `False` откатывает её целиком. Блокировки всех
+пакетов сохраняются до конца транзакции. Ключ — проект, вид и UUID цели.
+Нулевой UUID обозначает начальное состояние. Строки сохраняются без TTL:
+удаление может сделать старый снимок снова действительным. Размер таблицы
+зависит от числа разных ключей, повторная проверка обновляет ту же строку.
+
 ## Подключение
 
-В `pyproject.toml` сервиса — по тегу, без git в образе:
+В dev сервис и `aiip-kit` лежат рядом. В `pyproject.toml` сервиса:
 
 ```toml
-dependencies = [
-    "aiip-kit @ https://github.com/AI-Incident-Investigation-Platform/aiip-kit/archive/refs/tags/v0.1.0.tar.gz",
-]
+dependencies = ["aiip-kit"]
+
+[tool.uv.sources]
+aiip-kit = { path = "../aiip-kit", editable = true }
 ```
 
-Новая версия: здесь `make release V=0.1.1`, в сервисе — поменять тег и
-`uv lock`. Все сервисы обновлять одновременно не нужно.
+На хосте — `uv sync --locked` в сервисе. `make build` передаёт Docker
+контекст `kit=../aiip-kit`, в образ библиотека устанавливается без editable.
 
 ## Что внутри
 
@@ -98,11 +111,12 @@ from aiip_kit.messaging.publisher import AmqpPublisher
 from aiip_kit.outbox.relay import OutboxRelay
 
 relay = OutboxRelay(session_maker, outbox, AmqpPublisher(cfg.rabbitmq.url))
-task = asyncio.create_task(relay.run(stop_event, listen_dsn=cfg.database.dsn))
+task = asyncio.create_task(relay.run(stop_event, listen_dsn=cfg.database.async_database_url))
 ```
 
-`listen_dsn` — одно соединение `LISTEN` на под для мгновенной отправки;
-без него relay опрашивает таблицу раз в секунду.
+`listen_dsn` обязателен. На процесс нужен один сеансовый `LISTEN` вне пула.
+Дополнительные каналы передаются в `channels` как пары «имя → asyncio.Event».
+После подписки и каждого переподключения relay сверяется с БД.
 
 ### Консьюмер
 

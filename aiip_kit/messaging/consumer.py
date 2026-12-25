@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 import aio_pika
 from aio_pika.abc import AbstractChannel, AbstractIncomingMessage, AbstractQueue
+from aio_pika.exceptions import AMQPError, ChannelInvalidStateError
 from opentelemetry import context, propagate, trace
 from pydantic import ValidationError
 
@@ -83,7 +84,13 @@ class Consumer:
 
     async def handle(self, incoming: AbstractIncomingMessage) -> None:
         headers = incoming.headers or {}
-        attempt = int(str(headers.get(ATTEMPT_HEADER, 1)))
+        try:
+            attempt = int(str(headers.get(ATTEMPT_HEADER, 1)))
+        except ValueError:
+            attempt = 0
+        if not 1 <= attempt <= self._spec.max_attempts:
+            await self._dead(incoming, 0, "invalid_attempt")
+            return
         token = context.attach(propagate.extract({k: str(v) for k, v in headers.items()}))
         try:
             with self._tracer.start_as_current_span(f"consume {self._spec.name}"):
@@ -103,7 +110,18 @@ class Consumer:
             if attempt >= self._spec.max_attempts:
                 await self._dead(incoming, attempt, "attempts_exhausted", exc)
                 return
-            await self._retry(incoming, attempt)
+            try:
+                await self._retry(incoming, attempt)
+            except (AMQPError, ChannelInvalidStateError, OSError) as publish_error:
+                # Не оставляем prefetch навечно занятой неподтверждённой доставкой.
+                # При разрыве канала брокер сам вернёт оригинал в quorum-очередь.
+                log.warning(
+                    "Не подтверждена публикация повтора",
+                    extra=self._fields("consumer.retry_failed", incoming, attempt, publish_error),
+                )
+                if not self._channel.is_closed:
+                    await incoming.reject(requeue=True)
+                return
             await incoming.ack()
             log.warning(
                 "Сообщение отложено на повтор",
@@ -127,6 +145,8 @@ class Consumer:
                 headers={**(incoming.headers or {}), ATTEMPT_HEADER: attempt + 1},
             ),
             routing_key=retry_queue(self._spec.name, retry_delay(attempt)),
+            mandatory=True,
+            timeout=5,
         )
 
     async def _dead(
@@ -139,7 +159,6 @@ class Consumer:
         await incoming.reject(requeue=False)
         log.error(
             "Сообщение не обработано и отправлено в dead",
-            exc_info=exc if exc is not None and not isinstance(exc, TransientError) else None,
             extra={**self._fields("consumer.dead", incoming, attempt, exc), "reason": reason},
         )
 

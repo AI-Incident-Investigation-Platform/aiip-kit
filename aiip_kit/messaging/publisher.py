@@ -4,12 +4,29 @@ from typing import Protocol
 
 import aio_pika
 from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractRobustConnection
-from aio_pika.exceptions import AMQPError, DeliveryError, PublishError
+from aio_pika.exceptions import AMQPError, ChannelInvalidStateError
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from aiip_kit.errors import DependencyUnavailableError
 from aiip_kit.messaging.amqp import amqp_message
 from aiip_kit.messaging.message import MessageV1
 from aiip_kit.messaging.topology import Destination
+
+LIVE_REVISION = "x-aiip-live-revision"
+PROJECT_REVISION = "x-aiip-project-revision"
+_ADVANCE = """
+local revisions = {}
+for i,key in ipairs(KEYS) do
+    revisions[i] = redis.call('INCR', key)
+    redis.call('EXPIRE', key, 7200)
+end
+return revisions
+"""
+
+
+def revision_key(route: str) -> str:
+    return f"realtime:revision:{route}"
 
 
 class Publisher(Protocol):
@@ -35,7 +52,15 @@ class AmqpPublisher:
     получатели объявляют его так же.
     """
 
-    def __init__(self, url: str, *, connect_timeout: float = 5, publish_timeout: float = 5) -> None:
+    def __init__(
+        self,
+        url: str,
+        *,
+        connect_timeout: float = 5,
+        publish_timeout: float = 5,
+        revisions: Redis | None = None,
+    ) -> None:
+        self._revisions = revisions
         self._url = url
         self._connect_timeout = connect_timeout
         self._publish_timeout = publish_timeout
@@ -52,14 +77,30 @@ class AmqpPublisher:
         headers: Mapping[str, str],
     ) -> None:
         try:
-            exchange = await self._exchange(destination)
-            await exchange.publish(
-                amqp_message(body, message, headers),
-                routing_key=destination.routing_key,
-                mandatory=destination.mandatory,
-                timeout=self._publish_timeout,
-            )
-        except (TimeoutError, DeliveryError, PublishError, AMQPError, OSError) as exc:
+            # Внутренний timeout basic_publish не ограничивает ожидание reconnect.
+            async with asyncio.timeout(self._connect_timeout):
+                exchange = await self._exchange(destination)
+            async with asyncio.timeout(self._publish_timeout):
+                if self._revisions is not None and destination.exchange.endswith(".live"):
+                    # После commit, до публикации: потеря даже последнего кадра видна при renew.
+                    route = destination.routing_key
+                    keys = [revision_key(route)]
+                    if route.startswith("project.") and ".investigation." in route:
+                        keys.append(revision_key(route.partition(".investigation.")[0]))
+                    try:
+                        revisions = await self._revisions.eval(_ADVANCE, len(keys), *keys)
+                    except RedisError as exc:
+                        raise DependencyUnavailableError("dragonfly") from exc
+                    headers = {**headers, LIVE_REVISION: str(revisions[0])}
+                    if len(keys) == 2:
+                        headers = {**headers, PROJECT_REVISION: str(revisions[1])}
+                await exchange.publish(
+                    amqp_message(body, message, headers),
+                    routing_key=destination.routing_key,
+                    mandatory=destination.mandatory,
+                    timeout=self._publish_timeout,
+                )
+        except (ChannelInvalidStateError, AMQPError, OSError) as exc:
             raise DependencyUnavailableError("rabbitmq") from exc
 
     async def close(self) -> None:
@@ -67,19 +108,20 @@ class AmqpPublisher:
             await self._connection.close()
 
     async def _exchange(self, destination: Destination) -> AbstractExchange:
-        if (exchange := self._exchanges.get(destination.exchange)) is not None:
-            return exchange
         async with self._connecting:
-            if self._channel is None:
-                connection = await aio_pika.connect_robust(self._url, timeout=self._connect_timeout)
-                try:
-                    self._channel = await connection.channel(
-                        publisher_confirms=True, on_return_raises=True
-                    )
-                except BaseException:
-                    await connection.close()
-                    raise
-                self._connection = connection
+            if self._connection is None or self._connection.is_closed:
+                self._connection = await aio_pika.connect_robust(
+                    self._url, timeout=self._connect_timeout
+                )
+                self._channel = None
+            # RobustChannel восстанавливает exchange сам при временном разрыве.
+            # После окончательного закрытия объекты старого канала непригодны.
+            await self._connection.ready()
+            if self._channel is None or self._channel.is_closed:
+                self._exchanges.clear()
+                self._channel = await self._connection.channel(
+                    publisher_confirms=True, on_return_raises=True
+                )
             if destination.exchange not in self._exchanges:
                 self._exchanges[destination.exchange] = await self._channel.declare_exchange(
                     destination.exchange,
