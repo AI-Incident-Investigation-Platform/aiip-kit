@@ -1,4 +1,5 @@
 from typing import Any, cast
+from unittest.mock import patch
 
 import aio_pika
 import pytest
@@ -20,11 +21,13 @@ class FakeExchange:
     def __init__(self) -> None:
         self.published: list[tuple[aio_pika.Message, str]] = []
 
-    async def publish(self, message: aio_pika.Message, routing_key: str) -> None:
+    async def publish(self, message: aio_pika.Message, routing_key: str, **kwargs: object) -> None:
         self.published.append((message, routing_key))
 
 
 class FakeChannel:
+    is_closed = False
+
     def __init__(self) -> None:
         self.default_exchange = FakeExchange()
 
@@ -42,7 +45,7 @@ class FakeIncoming:
         self.outcome = "ack"
 
     async def reject(self, requeue: bool = False) -> None:
-        self.outcome = "dead"
+        self.outcome = "requeue" if requeue else "dead"
 
 
 def consumer(handler: Any) -> tuple[Consumer, FakeChannel]:
@@ -56,6 +59,16 @@ def body() -> bytes:
 
 async def handle(target: Consumer, incoming: FakeIncoming) -> None:
     await target.handle(cast(AbstractIncomingMessage, incoming))
+
+
+@pytest.mark.parametrize("attempt", ["bad", 0, -1, 4])
+async def test_invalid_attempt_is_dead_lettered(attempt: object) -> None:
+    target, channel = consumer(None)
+    incoming = FakeIncoming(body())
+    incoming.headers[ATTEMPT_HEADER] = attempt
+    await handle(target, incoming)
+    assert incoming.outcome == "dead"
+    assert not channel.default_exchange.published
 
 
 async def test_success_is_acked() -> None:
@@ -96,6 +109,17 @@ async def test_exhausted_attempts_go_to_dead() -> None:
 
     assert incoming.outcome == "dead"
     assert channel.default_exchange.published == []
+
+
+async def test_unconfirmed_retry_returns_original_to_broker() -> None:
+    async def handler(message: MessageV1, attempt: int) -> None:
+        raise TransientError
+
+    target, channel = consumer(handler)
+    incoming = FakeIncoming(body())
+    with patch.object(channel.default_exchange, "publish", side_effect=TimeoutError):
+        await handle(target, incoming)
+    assert incoming.outcome == "requeue"
 
 
 @pytest.mark.parametrize("error", [InboxConflictError("x"), ValueError("bug")])
