@@ -59,6 +59,64 @@ async def write(sessions: async_sessionmaker[AsyncSession], *messages: MessageV1
             await OutboxWriter(OUTBOX).add(session, message, DESTINATION)
 
 
+async def test_purge_serializes_before_scanning_rows(postgres: PostgresContainer) -> None:
+    engine = create_async_engine(postgres.get_connection_url())
+    table = outbox_table(MetaData(), "purge_outbox")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(table.create)
+            await conn.execute(
+                table.insert().values(
+                    message_id=uuid4(),
+                    destination={},
+                    body={},
+                    delivered_at=func.now() - timedelta(hours=25),
+                )
+            )
+        async with (
+            asyncio.timeout(10),
+            engine.connect() as observer,
+            engine.connect() as first,
+            engine.connect() as second,
+            asyncio.TaskGroup() as group,
+        ):
+            first_driver = (await first.get_raw_connection()).driver_connection
+            second_driver = (await second.get_raw_connection()).driver_connection
+            assert first_driver is not None and second_driver is not None
+            first_pid = first_driver.get_server_pid()
+            second_pid = second_driver.get_server_pid()
+            observer_pid = await observer.scalar(select(func.pg_backend_pid()))
+            await observer.execute(select(table.c.message_id).with_for_update())
+            relay = OutboxRelay(async_sessionmaker(first), table, FakePublisher())
+            other = OutboxRelay(async_sessionmaker(second), table, FakePublisher())
+            try:
+                a = group.create_task(relay.purge_delivered())
+                first_wait = select(func.pg_blocking_pids(first_pid))
+                while await observer.scalar(first_wait) != [observer_pid]:
+                    assert not a.done()
+                b = group.create_task(other.purge_delivered())
+                second_wait = select(func.pg_blocking_pids(second_pid))
+                while not (blockers := await observer.scalar(second_wait)):
+                    assert not b.done()
+                assert blockers == [first_pid]
+                key = "hashtext('aiip_kit.outbox.purge'), hashtext('purge_outbox')"
+                shared = text(f"SELECT pg_try_advisory_xact_lock_shared({key})")
+                assert await observer.scalar(shared) is False
+                waiting = await observer.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_locks WHERE pid=:pid "
+                        "AND locktype='advisory' AND NOT granted"
+                    ),
+                    {"pid": second_pid},
+                )
+                assert waiting == 1
+            finally:
+                await observer.rollback()
+        assert (a.result(), b.result()) == (1, 0)
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.parametrize("existing", [False, True])
 async def test_catalog_guards_reject_stale_snapshot_and_lock_through_commit(
     sessions: async_sessionmaker[AsyncSession], existing: bool

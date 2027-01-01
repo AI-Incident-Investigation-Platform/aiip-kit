@@ -41,6 +41,11 @@ def outbox_table(metadata: MetaData, name: str = "outbox") -> Table:
             "message_id",
             postgresql_where=text("delivered_at IS NULL AND parked_at IS NULL"),
         ),
+        Index(
+            f"ix_{name}_delivered_at",
+            "delivered_at",
+            postgresql_where=text("delivered_at IS NOT NULL"),
+        ),
     )
 
 

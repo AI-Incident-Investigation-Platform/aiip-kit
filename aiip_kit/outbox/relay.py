@@ -142,6 +142,15 @@ class OutboxRelay:
         table = self._table
         cutoff = func.now() - timedelta(hours=self._settings.keep_delivered_hours)
         async with self._session_maker() as session, session.begin():
+            # На большой таблице PostgreSQL может начать два сканирования с разных
+            # страниц. Сериализуем очистки до захвата строк, иначе возможен дедлок.
+            await session.execute(
+                select(
+                    func.pg_advisory_xact_lock(
+                        func.hashtext("aiip_kit.outbox.purge"), func.hashtext(table.name)
+                    )
+                )
+            )
             result = await session.execute(
                 delete(table).where(
                     table.c.delivered_at.is_not(None), table.c.delivered_at < cutoff
