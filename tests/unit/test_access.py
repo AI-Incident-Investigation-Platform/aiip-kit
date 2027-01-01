@@ -1,4 +1,5 @@
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator
 from uuid import UUID
@@ -81,6 +82,51 @@ async def test_fresh_cache_answers_without_projects(redis: FakeAsyncRedis) -> No
     assert source.calls == 0
 
 
+@pytest.mark.parametrize("oldest", ["project", "member", "role"])
+async def test_delayed_cache_hit_rechecks_earliest_deadline(
+    redis: FakeAsyncRedis, oldest: str
+) -> None:
+    project_id, principal = uuid.uuid4(), Principal(uuid.uuid4(), uuid.uuid4())
+    await live_session(redis, principal)
+    key = project_id, principal.user_id
+    await AclCacheWriter(redis).store(snapshot(*key, observed_at_ms=NOW + 100))
+    members = f"projects:members:{project_id}"
+    name, field = {
+        "project": (members, "$project"),
+        "member": (members, str(principal.user_id)),
+        "role": (f"projects:roles:{project_id}", "developer"),
+    }[oldest]
+    raw = await redis.hget(name, field)
+    assert raw is not None
+    value = json.loads(raw)
+    value.update(observed_at_ms=NOW, fresh_until_ms=NOW + 5000)
+    await redis.hset(name, field, json.dumps(value))
+    source = FakeAclSource({key: snapshot(*key, role=None, acl_version=2, observed_at_ms=NOW + 1)})
+    clock = iter((NOW + 5000, NOW + 5001, NOW + 5001))
+    checker = DragonflyAccessChecker(redis, source, clock_ms=lambda: next(clock))
+
+    with pytest.raises(ProjectNotFoundError):
+        await checker.grant(principal, project_id)
+    assert source.calls == 1
+
+
+@pytest.mark.parametrize("denial", ["inactive", "not_member"])
+async def test_delayed_cache_denial_refreshes_access(redis: FakeAsyncRedis, denial: str) -> None:
+    project_id, principal = uuid.uuid4(), Principal(uuid.uuid4(), uuid.uuid4())
+    await live_session(redis, principal)
+    key = project_id, principal.user_id
+    old = snapshot(*key, state="deleting") if denial == "inactive" else snapshot(*key, role=None)
+    await AclCacheWriter(redis).store(old)
+    source = FakeAclSource({key: snapshot(*key, acl_version=2, observed_at_ms=NOW + 5001)})
+    clock = iter((NOW + 5000, NOW + 5001, NOW + 5001))
+    checker = DragonflyAccessChecker(redis, source, clock_ms=lambda: next(clock))
+
+    grant = await checker.require(principal, project_id, "project.read")
+
+    assert grant.role_key == "developer"
+    assert source.calls == 1
+
+
 async def test_missing_permission_is_denied(redis: FakeAsyncRedis) -> None:
     project_id, principal = uuid.uuid4(), Principal(uuid.uuid4(), uuid.uuid4())
     await live_session(redis, principal)
@@ -159,6 +205,60 @@ async def test_cancelled_leader_does_not_cancel_another_request(redis: FakeAsync
             await leader
         release.set()
         assert (await follower).has("project.read")
+
+
+@pytest.mark.parametrize("count", [1, 8, 32])
+async def test_cancelled_waiters_do_not_report_handled_acl_failure(
+    redis: FakeAsyncRedis, count: int
+) -> None:
+    started, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    key = uuid.uuid4(), uuid.uuid4()
+    calls = 0
+
+    class Source:
+        async def fetch(self, project_id: UUID, user_id: UUID) -> AclSnapshot:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                await release.wait()
+                raise DependencyUnavailableError("projects")
+            return snapshot(project_id, user_id)
+
+    checker = DragonflyAccessChecker(redis, Source(), clock_ms=Clock())
+
+    async def join() -> AclSnapshot:
+        joined.set()
+        return await checker._fetch(*key)
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    errors: list[str] = []
+    loop.set_exception_handler(lambda _, context: errors.append(context["message"]))
+    try:
+        async with asyncio.timeout(3):
+            leader = asyncio.create_task(checker._fetch(*key))
+            await started.wait()
+            for _ in range(count):
+                joined.clear()
+                waiter = asyncio.create_task(join())
+                await joined.wait()
+                waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+            joined.clear()
+            follower = asyncio.create_task(join())
+            await joined.wait()
+            release.set()
+            for task in (leader, follower):
+                with pytest.raises(DependencyUnavailableError):
+                    await task
+            assert calls == 1
+            assert await checker._fetch(*key) == snapshot(*key)
+            assert calls == 2
+    finally:
+        loop.set_exception_handler(previous)
+    assert not errors
 
 
 async def test_stale_cache_without_projects_is_refused(redis: FakeAsyncRedis) -> None:

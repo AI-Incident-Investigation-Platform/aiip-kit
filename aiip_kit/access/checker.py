@@ -92,6 +92,9 @@ class DragonflyAccessChecker:
         status = _text(reply[0])
         if status == "no_session":
             raise NotAuthenticatedError
+        # Во время ожидания ответа Dragonfly мог истечь срок любого из трёх полей.
+        if status in ("ok", "inactive", "not_member") and int(reply[-1]) < self._clock_ms():
+            status = "stale"
         if status in ("inactive", "not_member"):
             raise ProjectNotFoundError(project_id)
         if status == "ok":
@@ -117,7 +120,10 @@ class DragonflyAccessChecker:
     async def _fetch(self, project_id: UUID, user_id: UUID) -> AclSnapshot:
         key = (project_id, user_id)
         while (pending := self._inflight.get(key)) is not None:
-            snapshot = await asyncio.shield(pending)
+            # wait не отменяет общее чтение и, в отличие от shield в Python 3.14,
+            # не сообщает обработанную лидером ошибку циклу после отмены ожидающего.
+            await asyncio.wait((pending,))
+            snapshot = pending.result()
             if snapshot is not None:
                 return snapshot
         future: asyncio.Future[AclSnapshot | None] = asyncio.get_running_loop().create_future()

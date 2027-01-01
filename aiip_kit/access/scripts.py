@@ -4,7 +4,7 @@
 """
 
 # KEYS: сессия auth, members проекта, roles проекта. ARGV: user_id, now_ms.
-# Ответ: {статус} или {"ok", role_key, permissions_json, lifecycle_version}.
+# Последнее поле решения — минимальный срок свежести использованных данных.
 CHECK = """
 if redis.call('EXISTS', KEYS[1]) == 0 then return {'no_session'} end
 local project_raw = redis.call('HGET', KEYS[2], '$project')
@@ -14,14 +14,17 @@ local now = tonumber(ARGV[2])
 local project = cjson.decode(project_raw)
 local member = cjson.decode(member_raw)
 if project.fresh_until_ms < now or member.fresh_until_ms < now then return {'stale'} end
-if project.state ~= 'active' then return {'inactive'} end
-if member.deleted then return {'not_member'} end
+local deadline = math.min(project.fresh_until_ms, member.fresh_until_ms)
+if project.state ~= 'active' then return {'inactive', deadline} end
+if member.deleted then return {'not_member', deadline} end
 local role_raw = redis.call('HGET', KEYS[3], member.role_key)
 if not role_raw then return {'miss'} end
 local role = cjson.decode(role_raw)
 if role.fresh_until_ms < now then return {'stale'} end
-if role.deleted then return {'not_member'} end
-return {'ok', member.role_key, cjson.encode(role.permissions), tostring(project.lifecycle_version)}
+deadline = math.min(deadline, role.fresh_until_ms)
+if role.deleted then return {'not_member', deadline} end
+return {'ok', member.role_key, cjson.encode(role.permissions),
+        tostring(project.lifecycle_version), deadline}
 """
 
 # KEYS: members проекта, roles проекта.

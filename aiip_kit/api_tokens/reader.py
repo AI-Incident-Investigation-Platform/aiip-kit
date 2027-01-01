@@ -115,7 +115,10 @@ class DragonflyApiTokenReader:
             if response.status_code == 404:
                 return None
             response.raise_for_status()
-            return ApiTokenInfo.from_json(response.json())
+            info = ApiTokenInfo.from_json(response.json())
+            if info.fresh_until_ms < self._clock_ms():
+                raise DependencyUnavailableError("projects")
+            return info
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise DependencyUnavailableError("projects") from exc
 

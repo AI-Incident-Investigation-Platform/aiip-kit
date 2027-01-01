@@ -3,9 +3,11 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 from fakeredis import FakeAsyncRedis
 
 from aiip_kit.api_tokens.reader import ApiTokenInfo, DragonflyApiTokenReader, token_digest
+from aiip_kit.errors import DependencyUnavailableError
 
 NOW = 1_790_000_000_000
 
@@ -66,6 +68,34 @@ async def test_miss_asks_projects_and_unknown_is_none() -> None:
         )
         assert await reader.resolve("aiip_known") is not None
         assert await reader.resolve("aiip_unknown") is None
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("delay", [4999, 5000, 5001])
+async def test_freshness_at_resolution(cached: bool, delay: int) -> None:
+    redis = FakeAsyncRedis()
+    value = token_json()
+    if cached:
+        await redis.set(f"projects:token:{token_digest('key')}", json.dumps(value))
+    calls = 0
+    now = NOW + delay if cached else NOW
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls, now
+        calls += 1
+        now = NOW + delay
+        return httpx.Response(200, json=value)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        reader = DragonflyApiTokenReader(
+            redis, client, "http://projects", no_token, clock_ms=lambda: now
+        )
+        if delay > 5000:
+            with pytest.raises(DependencyUnavailableError, match="projects"):
+                await reader.resolve("key")
+        else:
+            assert await reader.resolve("key") == ApiTokenInfo.from_json(value)
+        assert calls == int(not cached or delay > 5000)
 
 
 def test_scope_and_expiry_are_checked() -> None:
